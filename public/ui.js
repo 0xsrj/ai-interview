@@ -14,8 +14,9 @@ export async function api(path, body) {
   let res;
   try { res = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}); }
   catch { throw new Error('Could not reach the server. Check that it is still running, then try again.'); }
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(json.error || 'Something went wrong. Try again.');
+  const json = await res.json().catch(() => null);
+  if (!json) throw new Error('The interview server is not answering. It may be restarting, or this link may have only the pages and no server. Wait a minute, then try again.');
+  if (!res.ok) throw Object.assign(new Error(json.error || 'Something went wrong. Try again.'), { status: res.status });
   return json;
 }
 

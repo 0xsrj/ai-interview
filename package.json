@@ -5,11 +5,11 @@
   "type": "module",
   "description": "Prototype: live spoken management interviews built from a job description",
   "scripts": {
-    "start": "node --env-file=.env server/index.js",
+    "start": "node --env-file-if-exists=.env server/index.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.9"
   },
   "dependencies": {
     "@fontsource-variable/schibsted-grotesk": "^6.0.0",

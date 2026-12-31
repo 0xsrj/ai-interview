@@ -2,7 +2,8 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 
-const DIR = process.env.DATA_DIR ? new URL(`file://${process.env.DATA_DIR}/`) : new URL('../data/', import.meta.url);
+const FOLDER = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH;
+const DIR = FOLDER ? new URL(`file://${FOLDER}/`) : new URL('../data/', import.meta.url);
 const FILE = new URL('db.json', DIR);
 mkdirSync(DIR, { recursive: true });
 

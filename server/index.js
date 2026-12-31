@@ -10,8 +10,11 @@ import { LiveInterview } from './live.js';
 import { prepareDocument } from './rag.js';
 import { GeminiError } from './gemini.js';
 import { oneLine } from './text.js';
+import { createAccess } from './access.js';
 
 const PORT = Number(process.env.PORT || 5173);
+const access = createAccess(process.env, PORT);
+if (access.railway) process.env.TZ ??= 'Asia/Kolkata'; // so a deadline ends at midnight in India, not in UTC
 const PUBLIC = fileURLToPath(new URL('../public/', import.meta.url));
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml' };
 const live = new Map();
@@ -152,16 +155,20 @@ async function readBody(req) {
   try { return parts.length ? JSON.parse(Buffer.concat(parts)) : {}; } catch { throw bad(400, 'The request was not valid.'); }
 }
 
-// Only this computer's own pages may use the server, because it holds the API key.
-const HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
-const trusted = (req) => HOSTS.has(req.headers.host) && (!req.headers.origin || HOSTS.has(req.headers.origin.replace(/^https?:\/\//, '')));
-
 const server = http.createServer(async (req, res) => {
   const send = (status, body, type = MIME['.js'].replace('text/javascript', 'application/json')) => { res.writeHead(status, { 'content-type': type, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' }); res.end(body); };
   try {
-    if (!trusted(req)) throw bad(403, 'Not allowed.');
     const path = new URL(req.url, 'http://x').pathname;
+    if (path === '/healthz') return send(200, '{"ok":true}');
+    if (!access.trusted(req)) throw bad(403, 'Not allowed.');
     if (path.startsWith('/api/')) {
+      access.check(req, path);
+      if (path === '/api/session') return send(200, JSON.stringify({ signedIn: access.signedIn(req) }));
+      if (path === '/api/login' && req.method === 'POST') {
+        const cookie = access.login(req, (await readBody(req)).password);
+        if (cookie) res.setHeader('set-cookie', cookie);
+        return send(200, '{"signedIn":true}');
+      }
       for (const r of routes) {
         const m = r.method === req.method && r.re.exec(path);
         if (m) return send(200, JSON.stringify(await r.run(m.groups || {}, req.method === 'POST' ? await readBody(req) : {})));
@@ -183,7 +190,7 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 });
 server.on('upgrade', (req, socket, head) => {
   const id = /^\/ws\/interview\/([\w-]+)$/.exec(req.url)?.[1];
   const iv = id && Object.hasOwn(interviews, id) ? interviews[id] : null;
-  if (!trusted(req) || !iv || !(live.has(id) || (iv.status === 'ready' && iv.plan))) return socket.destroy();
+  if (!access.trusted(req) || !iv || !(live.has(id) || (iv.status === 'ready' && iv.plan))) return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
     ws.on('error', () => {});
     let session = live.get(id);
@@ -204,7 +211,9 @@ for (const iv of Object.values(interviews)) {
 
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { for (const l of live.values()) l.finish('server_stopped'); flush(); process.exit(0); });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Open http://localhost:${PORT}`);
+server.listen(PORT, access.bind, () => {
+  console.log(access.railway ? `Running on Railway, port ${PORT}` : `Open http://localhost:${PORT}`);
+  if (access.locked && !access.ready) console.error('APP_PASSWORD is missing or shorter than 12 characters, so nobody can sign in.');
+  if (access.railway && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.DATA_DIR) console.error('No volume is attached, so interviews and reports are lost at every deploy.');
   prepareDocument().then((c) => console.log(`Document ready: ${c.length} passages, ${c.filter((x) => x.vector).length} embedded`));
 });

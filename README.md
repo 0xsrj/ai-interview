@@ -38,6 +38,13 @@ The other prompts are `jd-analyst.md`, `plan-writer.md` and `assessor.md`, all i
 
 If a model is slow, over quota or busy, the next one starts. Change the lists in `.env`.
 
+## Put it online (Railway)
+
+1. Create a project from the GitHub repo.
+2. Add the variables `GEMINI_API_KEY` and `APP_PASSWORD` (at least 12 characters).
+3. Attach a volume mounted at `/data`, so interviews and reports survive a deploy.
+4. In Settings, Networking, generate a domain.
+
 ## Test it
 
 - `npm test` runs the rules, the filters and 100,000 simulated interviews. It uses no API calls.
@@ -46,9 +53,9 @@ If a model is slow, over quota or busy, the next one starts. Change the lists in
 ## Limits of this prototype
 
 - On the free Gemini plan, Google may use what is sent to improve its products. Use a paid plan before real students take part, then update the consent text in `public/room.js`.
-- There are no accounts. Anyone using this computer can open the college pages.
-- The server only accepts connections from this computer, so invitation links do not work elsewhere.
-- Data is kept in `data/db.json`. Nothing is deleted automatically.
+- There are no accounts. On your own computer nothing is locked. Online, one shared password opens everything except student invitation links.
+- Anyone with the shared password can see every group and result.
+- Data is kept in one file, `db.json`, so run a single copy of the server. Nothing is deleted automatically.
 - The candidate cannot talk over the interviewer. The microphone opens when the interviewer stops, which avoids echo from speakers.
 - The output filter works while audio is playing. A forbidden word can be partly heard before it is cut off.
 - Word documents cannot be uploaded. Use PDF or text.

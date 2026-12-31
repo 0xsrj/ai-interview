@@ -50,14 +50,21 @@ async function reportsView() {
   render(main, html`<div class="head"><h1>My reports</h1><p>Practice interviews from this browser. Only you can see them.</p></div>${all.length ? html`<div class="list">${all.map((iv) => html`<a class="item report-row" href="#/report/${iv.id}"><div><h3>${iv.role}</h3><p class="muted small">${day(iv.startedAt)} · ${mmss(iv.duration)} minutes</p></div><div class="mini" aria-hidden="true">${strip(played(iv), { label: '' })}</div>${iv.report ? html`<div class="row">${Object.keys(ZONES).map((z) => { const n = iv.report.items.filter((i) => i.zone === z).length; return n ? html`<span class="tag ${z}"><span aria-hidden="true">${ZONES[z].mark}</span> ${ZONES[z].name}: ${n}</span>` : ''; })}</div>` : html`<p>Report not ready</p>`}</a>`)}</div>` : html`<div class="empty"><h2>No interviews yet</h2><p>Your report appears here after your first interview.</p><a class="btn primary" href="#/">Choose a job description</a></div>`}`);
 }
 
+function passwordView() {
+  render(main, html`<div class="head"><h1>Enter the password</h1><p>This site is private. Students with an invitation link do not need the password: open the link itself.</p></div>
+    <form class="panel stack" id="unlock" style="max-width:480px"><input type="text" autocomplete="username" value="interview" hidden><div><label for="password">Password</label><input id="password" type="password" required autocomplete="current-password"></div><div class="actions"><button class="primary">Continue</button></div></form>`);
+  $('#unlock').onsubmit = (e) => { e.preventDefault(); busy($('#unlock .primary'), 'Checking', async () => { await api('/api/login', { password: $('#password').value }); go(); }); };
+}
+
+// The last value marks pages that need the shared password when the site is online.
 const ROUTES = [
-  [/^\/$/, 'practise', () => homeView()],
-  [/^\/review$/, 'practise', (_, q) => reviewView(q)],
+  [/^\/$/, 'practise', () => homeView(), true],
+  [/^\/review$/, 'practise', (_, q) => reviewView(q), true],
   [/^\/room\/([\w-]+)$/, 'practise', (m) => roomView(main, m[1])],
   [/^\/reports$/, 'reports', () => reportsView()],
   [/^\/report\/([\w-]+)(\/staff)?$/, 'reports', (m) => reportView(main, m[1], !!m[2])],
-  [/^\/college$/, 'college', () => collegeView(main)],
-  [/^\/college\/([\w-]+)$/, 'college', (m) => groupView(main, m[1])],
+  [/^\/college$/, 'college', () => collegeView(main), true],
+  [/^\/college\/([\w-]+)$/, 'college', (m) => groupView(main, m[1]), true],
   [/^\/join\/([\w-]+)$/, '', (m) => joinView(main, m[1])],
 ];
 let leave, turn = 0;
@@ -74,7 +81,9 @@ async function go() {
   const wait = setTimeout(() => { if (mine === turn && main.firstElementChild === before) { render(main, skeleton()); scrollTo({ top: 0, behavior: 'instant' }); } }, 120);
   try {
     if (!route) throw new Error('This page does not exist.');
-    const off = await route[2](route[0].exec(path), new URLSearchParams(query));
+    const locked = route[3] && !(await api('/api/session')).signedIn;
+    if (mine !== turn) return;
+    const off = locked ? passwordView() : await route[2](route[0].exec(path), new URLSearchParams(query));
     if (mine === turn) leave = typeof off === 'function' ? off : null; else if (typeof off === 'function') off();
   } catch (e) {
     if (mine !== turn) return;
