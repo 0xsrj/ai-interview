@@ -114,3 +114,76 @@ test('when every voice model is over quota, the candidate is told why', async ()
   await assert.rejects(x.s.connect(), /quota/);
   x.stop();
 });
+
+const pcm = (level) => { const b = Buffer.alloc(1280); for (let i = 0; i < 640; i++) b.writeInt16LE(Math.round((i % 2 ? 1 : -1) * level * 32767), i * 2); return b; };
+
+test('a quiet microphone counts as speech, and steady room noise does not', async () => {
+  const x = setup(); await x.begin();
+  for (let i = 0; i < 25; i++) x.s.onMic(pcm(0.0025));
+  assert.ok(!x.s.line.voiced, 'room noise was taken for an answer');
+  for (let i = 0; i < 5; i++) x.s.onMic(pcm(0.009));
+  assert.ok(x.s.line.voiced, 'a soft voice was ignored');
+  x.s.onBrowser({ t: 'finish_answer' });
+  assert.equal(x.s.phase, 'thinking');
+  x.stop();
+});
+
+test('muting does not make the room sound loud afterwards', async () => {
+  const x = setup(); await x.begin();
+  for (let i = 0; i < 10; i++) x.s.onMic(pcm(0.0045));
+  for (let i = 0; i < 50; i++) x.s.onMic(pcm(0));
+  for (let i = 0; i < 25; i++) x.s.onMic(pcm(0.0045));
+  assert.ok(!x.s.line.voiced);
+  x.stop();
+});
+
+test('recognised words count as an answer, and finishing with no answer is explained', async () => {
+  const x = setup(); await x.begin();
+  const n = x.told.length;
+  x.s.onBrowser({ t: 'finish_answer' });
+  assert.equal(x.s.phase, 'listening');
+  assert.deepEqual(x.told.slice(n).map((m) => m.t), ['state', 'notice']);
+  x.s.onHeard('I led the team.');
+  x.s.onBrowser({ t: 'finish_answer' });
+  assert.equal(x.s.phase, 'thinking');
+  x.stop();
+});
+
+test('someone who is typing is not hurried as if silent, but the answer limit still holds', async () => {
+  const x = setup(); await x.begin();
+  const silent = () => x.sent.some((m) => /has been silent/.test(m.realtimeInput?.text || ''));
+  x.s.micAt = x.s.now - 25_000;
+  x.s.onBrowser({ t: 'typing' }); x.s.tick();
+  assert.ok(!silent());
+  x.s.typingAt = Date.now() - 20_000; x.s.tick();
+  assert.ok(silent());
+  x.s.onBrowser({ t: 'typing' }); x.s.micAt = x.s.now - 150_100; x.s.tick();
+  assert.equal(x.s.phase, 'thinking');
+  x.stop();
+});
+
+test('a reply that began without permission does not cause the long wait', async () => {
+  const x = setup(); await x.begin();
+  const reminded = () => x.sent.some((m) => /has stopped speaking/.test(m.realtimeInput?.text || ''));
+  x.s.line.voiced = true; x.s.lastVoice = Date.now() - 4000;
+  x.s.onAudio(Buffer.alloc(480));
+  await x.tool({ answer_state: 'unfinished' });
+  x.s.tick(); assert.ok(reminded());
+  x.stop();
+  const y = setup(); await y.begin();
+  y.s.line.voiced = true; y.s.lastVoice = Date.now() - 4000;
+  await y.tool({ answer_state: 'unfinished' });
+  y.s.tick(); assert.ok(!y.sent.some((m) => /has stopped speaking/.test(m.realtimeInput?.text || '')), 'a thinking pause was cut short');
+  y.stop();
+});
+
+test('pressing "I have finished" is final, even if the model thinks the answer is unfinished', async () => {
+  const x = setup(); await x.begin();
+  x.s.line.voiced = true; x.s.lastVoice = Date.now();
+  x.s.onBrowser({ t: 'finish_answer' });
+  assert.equal(x.s.phase, 'thinking');
+  await x.tool({ answer_state: 'unfinished' });
+  assert.equal(x.s.phase, 'thinking', 'the candidate was sent back to listening');
+  assert.ok(x.s.grant, 'the interviewer was not allowed to reply');
+  x.stop();
+});

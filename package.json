@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@fontsource-variable/schibsted-grotesk": "^6.0.0",
+    "unpdf": "1.9.1",
     "ws": "^8.23.4"
   }
 }

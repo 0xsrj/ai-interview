@@ -17,7 +17,9 @@ const VOICE = () => process.env.LIVE_VOICE || 'Kore';
 const URL_LIVE = () => `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${process.env.GEMINI_API_KEY}`;
 
 const HOLD_MS = 350;          // audio waits this long so the filter can read ahead of it
-const VOICE_LEVEL = 0.012;    // RMS above this counts as the candidate speaking
+const VOICE_LEVEL = 0.012;    // RMS above this always counts as the candidate speaking
+const QUIET_VOICE = 0.003;    // a soft voice or a low microphone counts from here, if it stands clear of the room noise
+const TYPING_MS = 15_000;     // someone who typed this recently is still answering
 const SILENT_MS = { normal: 20_000, case_start: 75_000 };
 const NUDGE_MS = 5_000;
 const START_MS = 3_500;       // a permitted move should be spoken within this time
@@ -118,6 +120,7 @@ export class LiveInterview {
   onBrowser(m) {
     if (m.t === 'played') this.onPlayed();
     else if (m.t === 'finish_answer') this.endAnswer();
+    else if (m.t === 'typing') this.typingAt = Date.now();
     else if (m.t === 'typed') this.onTyped(String(m.text || '').slice(0, 4000));
     else if (m.t === 'end') this.finish('ended_early');
   }
@@ -127,12 +130,19 @@ export class LiveInterview {
     let sum = 0;
     const n = pcm.length >> 1;
     for (let i = 0; i < n; i++) { const v = pcm.readInt16LE(i * 2) / 32768; sum += v * v; }
-    if (Math.sqrt(sum / Math.max(n, 1)) > VOICE_LEVEL) {
+    if (this.isVoice(Math.sqrt(sum / Math.max(n, 1)))) {
       this.lastVoice = Date.now();
       if (this.line && !this.line.voiced) { this.line.voiced = true; this.line.start = this.now; }
       if (this.line) this.line.end = this.now;
     }
     this.send({ realtimeInput: { audio: { data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' } } });
+  }
+
+  /** Compares loudness with the background, so a quiet microphone is not mistaken for silence. */
+  isVoice(level) {
+    if (level < 1e-4) return false; // muted, which says nothing about the room
+    this.floor = this.floor == null || level < this.floor ? level : this.floor + (level - this.floor) * 0.01;
+    return level > Math.min(VOICE_LEVEL, Math.max(QUIET_VOICE, this.floor * 3));
   }
 
   onTyped(text) {
@@ -149,7 +159,8 @@ export class LiveInterview {
 
   async start() {
     try {
-      await buildIndex(this.iv.jd).then((ix) => { this.index = ix; });
+      // The index is only needed for a candidate's question, so the greeting does not wait for it.
+      this.index = buildIndex(this.iv.jd).catch((e) => { this.log('index failed', e.message); return { search: async () => ({ method: 'none', best: 0, passages: [] }) }; });
       await this.connect();
     } catch (e) {
       this.log('start failed', e.message);
@@ -211,7 +222,7 @@ export class LiveInterview {
         inputAudioTranscription: {}, outputAudioTranscription: {},
         contextWindowCompression: { slidingWindow: {} },
         sessionResumption: handle ? { handle } : {},
-        realtimeInputConfig: { automaticActivityDetection: { startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', endOfSpeechSensitivity: 'END_SENSITIVITY_LOW', prefixPaddingMs: 300, silenceDurationMs: 1400 } },
+        realtimeInputConfig: { automaticActivityDetection: { startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', endOfSpeechSensitivity: 'END_SENSITIVITY_LOW', prefixPaddingMs: 300, silenceDurationMs: 1100 } },
       } })));
       ws.on('message', (d) => {
         const m = JSON.parse(d.toString());
@@ -268,6 +279,8 @@ export class LiveInterview {
     if (!line) return;
     if (/[.?!]$/.test(line.text) && /^\S/.test(text)) line.text += ' ';
     line.text = (line.text + text).replace(/\s+/g, ' ').trimStart();
+    // Words were recognised, so this is an answer however quiet it was.
+    if (line === this.line && !line.voiced && line.text) { line.voiced = true; line.start = this.micAt; line.end = this.now; this.lastVoice = Date.now(); }
     this.tell({ t: 'line', line });
   }
 
@@ -289,7 +302,7 @@ export class LiveInterview {
     const query = oneLine(args.candidate_question).slice(0, 300);
     if (query && !this.stepIn) {
       this.toThinking();
-      const found = await this.index.search(query);
+      const found = await (await this.index).search(query);
       this.log('lookup', found.method, found.best.toFixed(3), found.passages.map((p) => p.title).join(' | ') || 'NOT IN DOCUMENT');
       const last = this.exchange.move.type === 'invite_questions' ? 'ask whether they have another question' : 'repeat your last question briefly';
       const say = found.passages.length
@@ -300,8 +313,11 @@ export class LiveInterview {
       return reply(say);
     }
 
+    // The candidate pressed "I have finished". Their word beats the model's guess.
+    if (this.micShut && args.answer_state === 'unfinished') args.answer_state = 'finished';
     if (args.answer_state === 'unfinished' && !this.stepIn && !this.waited) {
       this.waited = true;
+      this.spokeEarly = !!this.unheard; // it began to reply, so it does not need the long wait
       this.waitGate = true;
       this.setPhase('listening');
       return reply({ do: 'Say nothing. The candidate is still thinking.' });
@@ -328,7 +344,7 @@ export class LiveInterview {
   commit() {
     const g = this.grant;
     g.committed = true;
-    this.stepIn = false; this.waited = false; this.waitGate = false; this.unheard = false;
+    this.stepIn = false; this.waited = false; this.spokeEarly = false; this.typingAt = 0; this.waitGate = false; this.unheard = false;
     this.closeLine();
     if (!g.sameExchange) {
       const last = this.segments.at(-1);
@@ -464,7 +480,10 @@ export class LiveInterview {
   /** "I've finished" button, or the answer limit. Ends the audio turn so the model replies at once. */
   endAnswer() {
     if (this.phase !== 'listening') return;
-    if (!this.line?.voiced && !this.stepIn) return;
+    if (!this.line?.voiced && !this.stepIn) {
+      this.sendState();
+      return this.tell({ t: 'notice', text: 'We have not heard an answer yet. Speak a little louder, or type it instead.' });
+    }
     this.micShut = true;
     this.toThinking();
     this.send({ realtimeInput: { audioStreamEnd: true } });
@@ -488,9 +507,11 @@ export class LiveInterview {
     };
   }
 
-  sendState() {
+  sendState() { this.tell({ t: 'state', ...this.stateView() }); }
+
+  stateView() {
     const e = this.exchange;
-    this.tell({ t: 'state', phase: this.phase, answerStart: this.phase === 'listening' ? this.micAt : null, answerCap: e ? this.capFor(e) * 60_000 : null, clock: this.clockView() });
+    return { phase: this.phase, answerStart: this.phase === 'listening' ? this.micAt : null, answerCap: e ? this.capFor(e) * 60_000 : null, clock: this.clockView() };
   }
 
   capFor(e) { return e.move.limit === RULES.exchange ? RULES.answerCap : e.move.limit - 0.5; }
@@ -503,6 +524,7 @@ export class LiveInterview {
     if (t - (this.sentAt || 0) >= 1000) { this.sentAt = t; this.tell({ t: 'clock', clock: this.clockView() }); }
     if (this.reconnecting || !this.exchange) return;
     const nudgeable = t - (this.nudgedAt || 0) > NUDGE_MS;
+    const typing = t - (this.typingAt || 0) < TYPING_MS;
 
     if (this.phase === 'listening') {
       const answer = (this.now - this.micAt) / 60_000;
@@ -512,9 +534,9 @@ export class LiveInterview {
         this.log('answer limit reached');
         this.endAnswer();
         this.control('The answer has reached its limit. Call next_move now with answer_state "finished".');
-      } else if (!this.line?.voiced && this.now - this.micAt > (SILENT_MS[this.exchange.move.type] || SILENT_MS.normal) && nudgeable) {
+      } else if (!this.line?.voiced && this.now - this.micAt > (SILENT_MS[this.exchange.move.type] || SILENT_MS.normal) && nudgeable && !typing) {
         this.control('The candidate has been silent. Call next_move now with answer_state "stuck" and evidence "none".');
-      } else if (this.line?.voiced && this.lastVoice && t - this.lastVoice > (this.waited ? 8000 : NUDGE_MS) && nudgeable) {
+      } else if (this.line?.voiced && this.lastVoice && t - this.lastVoice > (this.waited ? (this.spokeEarly ? 3500 : 8000) : NUDGE_MS) && nudgeable && !typing) {
         this.control(`The candidate has stopped speaking. ${REMIND}`);
       }
     } else if (this.phase === 'speaking' && this.grant && !this.turn.bytes && t - this.grant.at > NUDGE_MS && nudgeable) {

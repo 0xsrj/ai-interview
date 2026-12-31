@@ -4,11 +4,11 @@ import { extname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { interviews, groups, newId, save, flush } from './store.js';
-import { analyseJD, cleanRequirements, writePlan } from './jd.js';
+import { analyseOnce, cleanRequirements, readJobPdf, writePlan } from './jd.js';
 import { writeReport, reviewChallenge } from './report.js';
 import { LiveInterview } from './live.js';
 import { prepareDocument } from './rag.js';
-import { readPdf, GeminiError } from './gemini.js';
+import { GeminiError } from './gemini.js';
 import { oneLine } from './text.js';
 
 const PORT = Number(process.env.PORT || 5173);
@@ -84,8 +84,8 @@ function byToken(token) {
 // ---------- routes ----------
 
 const routes = [
-  ['POST', '/api/pdf', async (_, b) => ({ text: (await readPdf(text(b.data, 14_000_000, 'The file', 10))).slice(0, 20_000) })],
-  ['POST', '/api/analyse', (_, b) => analyseJD(text(b.jd, 20_000, 'The job description', 1), { chosenRole: oneLine(b.role).slice(0, 120), details: String(b.details || '').slice(0, 2000) })],
+  ['POST', '/api/pdf', (_, b) => readJobPdf(b.data)],
+  ['POST', '/api/analyse', (_, b) => analyseOnce(text(b.jd, 20_000, 'The job description', 1), { chosenRole: oneLine(b.role).slice(0, 120), details: String(b.details || '').slice(0, 2000) })],
   ['POST', '/api/interviews', (_, b) => {
     const iv = newInterview({ mode: 'practice', name: oneLine(text(b.name, 60, 'Your name', 1)), role: oneLine(text(b.role, 120, 'The role', 2)), jd: text(b.jd, 24_000, 'The job description', 1), requirements: cleanRequirements(b.requirements), resume: text(b.resume, 12_000, 'The résumé') });
     plan(iv);

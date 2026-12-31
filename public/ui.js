@@ -24,13 +24,14 @@ export async function busy(button, label, run) {
   const old = button.innerHTML;
   const holder = button.closest('form, .actions, section') || button.parentElement;
   $('.error', holder)?.remove();
-  button.disabled = true; button.textContent = label;
+  button.disabled = true; button.setAttribute('aria-busy', 'true'); button.textContent = label;
   try { return await run(); }
   catch (e) {
     const p = document.createElement('p');
     p.className = 'error'; p.setAttribute('role', 'alert'); p.textContent = e.message;
     (button.closest('.actions') || button).after(p);
-  } finally { if (button.isConnected) { button.disabled = false; button.innerHTML = old; } }
+    p.scrollIntoView({ block: 'nearest' });
+  } finally { button.removeAttribute('aria-busy'); if (button.isConnected) { button.disabled = false; button.innerHTML = old; } }
 }
 
 const store = (area) => ({
@@ -65,3 +66,12 @@ export function strip(blocks, { marks = [], now = null, label }) {
 }
 /** Lays blocks end to end. */
 export const lay = (list) => { let at = 0; return list.map((b) => { const x = { ...b, at }; at += b.min; return x; }); };
+
+/** The blocks of a finished interview, each coloured by the zone of its requirement. */
+export function played(iv) {
+  const item = Object.fromEntries((iv.report?.items || []).map((i) => [i.id, i]));
+  return (iv.segments || []).map((s) => ({ at: s.start / 60000, min: (s.end - s.start) / 60000, kind: s.id ? item[s.id]?.zone || 'none' : 'spent', title: `${mmss(s.start)} ${s.id ? item[s.id]?.name || '' : s.section}` }));
+}
+
+/** Grey shapes in the layout of a page, shown while its data loads. */
+export const skeleton = () => html`<div class="skeleton" role="status"><span class="sr">Loading</span><i class="k-title"></i><i class="k-line"></i><i class="k-strip"></i><i class="k-block"></i><i class="k-block"></i></div>`;

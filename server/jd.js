@@ -1,6 +1,7 @@
 // Turns a job description into ranked requirements, then into a question plan.
 import { readFileSync } from 'node:fs';
-import { generateJSON, REPORT_MODELS } from './gemini.js';
+import { Worker } from 'node:worker_threads';
+import { generateJSON, readPdf, REPORT_MODELS } from './gemini.js';
 import { RULES } from './clock.js';
 import { isProtected } from './guard.js';
 import { findQuote, oneLine } from './text.js';
@@ -9,6 +10,75 @@ const prompt = (f) => readFileSync(new URL(`../prompts/${f}`, import.meta.url), 
 const str = { type: 'string' }, int = { type: 'integer' }, bool = { type: 'boolean' };
 const obj = (properties) => ({ type: 'object', properties, required: Object.keys(properties) });
 const arr = (items) => ({ type: 'array', items });
+
+// ---------- PDF files ----------
+
+const PDF_BYTES = 10_000_000, PDF_PAGES = 20, PDF_MS = 10_000;
+export const JD_CHARS = 20_000;
+const refuse = (status, message) => Object.assign(new Error(message), { status });
+const BROKEN = 'This PDF is damaged and cannot be opened. Export it again, or paste the text instead.';
+
+/** Checks an upload before anything tries to parse it. Returns the bytes. */
+export function pdfBytes(base64) {
+  const bytes = Buffer.from(String(base64 || ''), 'base64');
+  if (!bytes.length) throw refuse(422, 'This file is empty. Choose another file, or paste the text instead.');
+  if (bytes.length > PDF_BYTES) throw refuse(413, 'This file is over 10 MB. Paste the text instead.');
+  // The PDF format allows a little other data before the header.
+  if (bytes.subarray(0, 1024).includes('%PDF-')) return bytes;
+  const word = bytes.subarray(0, 2).toString('latin1') === 'PK' || bytes.readUInt8(0) === 0xd0;
+  throw refuse(422, word ? 'This looks like a Word document, not a PDF. Save it as a PDF, or paste the text instead.' : 'This file is not a PDF, even though its name may say so. Choose another file, or paste the text instead.');
+}
+
+// Runs apart from the server, because a hostile or huge file must not stall a live interview.
+const EXTRACT = `
+const { parentPort, workerData: d } = require('node:worker_threads');
+import(d.lib).then(async ({ getDocumentProxy }) => {
+  const pdf = await getDocumentProxy(d.bytes, { verbosity: 0, maxImageSize: 16777216 });
+  const pages = [];
+  for (let n = 1; n <= Math.min(pdf.numPages, d.max); n++) {
+    const { items } = await (await pdf.getPage(n)).getTextContent();
+    pages.push(items.map((x) => (x.str || '') + (x.hasEOL ? '\\n' : '')).join(''));
+  }
+  parentPort.postMessage({ pages, total: pdf.numPages });
+}).catch((e) => parentPort.postMessage({ failed: e.name, message: e.message }));`;
+
+/** The text stored in a PDF, one string per page, and the page count. A scan has no text. */
+export function pdfText(bytes) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(EXTRACT, { eval: true, workerData: { bytes: new Uint8Array(bytes), lib: import.meta.resolve('unpdf'), max: PDF_PAGES }, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+    const end = (fn, value) => { clearTimeout(timer); worker.terminate(); fn(value); };
+    const timer = setTimeout(() => end(reject, refuse(422, 'This PDF took too long to open. Paste the text instead.')), PDF_MS);
+    worker.once('error', () => end(reject, refuse(422, BROKEN)));
+    worker.once('message', (m) => {
+      if (m.pages) return end(resolve, { pages: m.pages.map((t) => t.trim()), total: m.total });
+      end(reject, refuse(422, m.failed === 'PasswordException' ? 'This PDF is locked with a password. Save a copy without the password, or paste the text instead.' : BROKEN));
+    });
+  });
+}
+
+/** False for a scan, or when the PDF's fonts hide which letters it uses. */
+export function readable(pages) {
+  const all = pages.join(''), solid = all.replace(/\s/g, '');
+  const real = solid.match(/[\p{L}\p{M}\p{N}\p{P}\p{Sc}]/gu)?.length || 0;
+  const filled = pages.filter((t) => t.length > 40).length;
+  return real >= 80 && real / solid.length > 0.85 && filled >= pages.length / 2;
+}
+
+/** Reads a PDF here when it holds text, which takes milliseconds. Gemini reads only scans. */
+export async function readJobPdf(base64, ocr = readPdf) {
+  const bytes = pdfBytes(base64);
+  const { pages, total } = await pdfText(bytes);
+  let text = pages.filter(Boolean).join('\n\n');
+  const scanned = !readable(pages);
+  if (scanned) {
+    const seen = await ocr(bytes.toString('base64'));
+    if (seen.replace(/\s/g, '').length > text.replace(/\s/g, '').length || !text) text = seen;
+  }
+  if (!text) throw refuse(422, 'We could not find any text in this PDF. Try a clearer copy, or paste the text instead.');
+  return { text: text.slice(0, JD_CHARS), scanned, shortened: text.length > JD_CHARS || total > pages.length };
+}
+
+// ---------- analysis ----------
 
 const ANALYSIS = obj({
   status: { type: 'string', enum: ['ok', 'too_short', 'not_management', 'multiple_roles'] },
@@ -43,6 +113,17 @@ export function rankRequirements(raw, jd) {
     if (essential) left--;
     return { id: `r${i + 1}`, name: r.name, tests: r.tests, jdSentence: r.jdSentence, why: r.why, essential };
   }).sort((a, b) => b.essential - a.essential);
+}
+
+// The same text gives the same answer at once, so a repeated sample or a second click costs nothing.
+const analysed = new Map();
+export function analyseOnce(jd, options = {}, run = analyseJD) {
+  const key = JSON.stringify([jd, options.chosenRole || '', options.details || '']);
+  if (!analysed.has(key)) {
+    analysed.set(key, run(jd, options).catch((e) => { analysed.delete(key); throw e; }));
+    if (analysed.size > 100) analysed.delete(analysed.keys().next().value);
+  }
+  return analysed.get(key);
 }
 
 export async function analyseJD(jd, { chosenRole = '', details = '' } = {}) {
